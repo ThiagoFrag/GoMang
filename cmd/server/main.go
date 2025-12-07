@@ -12,41 +12,66 @@ import (
 "strconv"
 
 "github.com/ThiagoFrag/mangascraper"
+"github.com/ThiagoFrag/mangascraper/sync"
 )
 
 var scraper *mangascraper.Scraper
+var syncHandler *sync.Handler
 
 func main() {
 port := flag.Int("port", 8080, "Port to run the server on")
+syncFile := flag.String("sync-file", "sync_data.json", "Path to sync data file")
 flag.Parse()
 
 scraper = mangascraper.New()
 
-// Routes
-http.HandleFunc("/api/sources", corsMiddleware(handleSources))
-http.HandleFunc("/api/mangas", corsMiddleware(handleMangas))
-http.HandleFunc("/api/search", corsMiddleware(handleSearch))
-http.HandleFunc("/api/manga/details", corsMiddleware(handleMangaDetails))
-http.HandleFunc("/api/manga/chapters", corsMiddleware(handleChapters))
-http.HandleFunc("/api/chapter/pages", corsMiddleware(handlePages))
-http.HandleFunc("/api/genres", corsMiddleware(handleGenres))
-http.HandleFunc("/api/popular", corsMiddleware(handlePopular))
-http.HandleFunc("/api/latest", corsMiddleware(handleLatest))
-http.HandleFunc("/health", handleHealth)
+// Initialize sync store and handler
+syncStore := sync.NewStore(*syncFile)
+syncHandler = sync.NewHandler(syncStore)
+
+// Create mux
+mux := http.NewServeMux()
+
+// Routes - Manga
+mux.HandleFunc("/api/sources", corsMiddleware(handleSources))
+mux.HandleFunc("/api/mangas", corsMiddleware(handleMangas))
+mux.HandleFunc("/api/search", corsMiddleware(handleSearch))
+mux.HandleFunc("/api/manga/details", corsMiddleware(handleMangaDetails))
+mux.HandleFunc("/api/manga/chapters", corsMiddleware(handleChapters))
+mux.HandleFunc("/api/chapter/pages", corsMiddleware(handlePages))
+mux.HandleFunc("/api/genres", corsMiddleware(handleGenres))
+mux.HandleFunc("/api/popular", corsMiddleware(handlePopular))
+mux.HandleFunc("/api/latest", corsMiddleware(handleLatest))
+
+// Routes - Sync (using the sync package)
+syncHandler.RegisterRoutes(mux)
+
+// Health check
+mux.HandleFunc("/health", handleHealth)
 
 addr := fmt.Sprintf(":%d", *port)
 log.Printf("MangaScraper API running on http://localhost%s", addr)
+log.Printf("Sync data file: %s", *syncFile)
 log.Printf("Endpoints:")
-log.Printf("  GET /api/sources              - List available sources")
-log.Printf("  GET /api/mangas?source=X&page=1 - Get mangas from source")
-log.Printf("  GET /api/search?source=X&q=query - Search mangas")
-log.Printf("  GET /api/manga/details?url=X  - Get manga details")
-log.Printf("  GET /api/manga/chapters?url=X - Get manga chapters")
-log.Printf("  GET /api/chapter/pages?url=X  - Get chapter pages")
-log.Printf("  GET /api/genres?source=X      - Get genres")
-log.Printf("  GET /api/popular?source=X     - Get popular mangas")
-log.Printf("  GET /api/latest?source=X      - Get latest updates")
-log.Fatal(http.ListenAndServe(addr, nil))
+log.Printf("  === MANGA ===")
+log.Printf("  GET  /api/sources              - List available sources")
+log.Printf("  GET  /api/mangas?source=X&page=1 - Get mangas from source")
+log.Printf("  GET  /api/search?source=X&q=query - Search mangas")
+log.Printf("  GET  /api/manga/details?url=X  - Get manga details")
+log.Printf("  GET  /api/manga/chapters?url=X - Get manga chapters")
+log.Printf("  GET  /api/chapter/pages?url=X  - Get chapter pages")
+log.Printf("  GET  /api/genres?source=X      - Get genres")
+log.Printf("  GET  /api/popular?source=X     - Get popular mangas")
+log.Printf("  GET  /api/latest?source=X      - Get latest updates")
+log.Printf("  === SYNC ===")
+log.Printf("  GET  /api/sync?user_id=X       - Get user sync data")
+log.Printf("  POST /api/sync                 - Sync user data (merge)")
+log.Printf("  POST /api/sync/favorites       - Add favorite")
+log.Printf("  DELETE /api/sync/favorites?user_id=X&item_id=Y&type=Z - Remove favorite")
+log.Printf("  GET  /api/sync/status          - Get sync stats")
+log.Printf("  GET  /api/sync/status?user_id=X - Get user status")
+log.Printf("  POST /api/sync/register        - Register new user")
+log.Fatal(http.ListenAndServe(addr, mux))
 }
 
 func corsMiddleware(next http.HandlerFunc) http.HandlerFunc {
@@ -65,10 +90,12 @@ next(w, r)
 }
 
 func jsonResponse(w http.ResponseWriter, data interface{}) {
+w.Header().Set("Content-Type", "application/json")
 json.NewEncoder(w).Encode(data)
 }
 
 func jsonError(w http.ResponseWriter, message string, code int) {
+w.Header().Set("Content-Type", "application/json")
 w.WriteHeader(code)
 json.NewEncoder(w).Encode(map[string]string{"error": message})
 }
@@ -95,55 +122,50 @@ page = parsed
 }
 }
 
-mangas, totalPages, err := scraper.GetAllMangas(source, page)
+genre := r.URL.Query().Get("genre")
+
+var mangas []mangascraper.Manga
+var err error
+if genre != "" {
+mangas, err = scraper.GetMangasByGenre(source, genre)
+} else {
+mangas, _, err = scraper.GetAllMangas(source, page)
+}
+
 if err != nil {
 jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
 
-jsonResponse(w, map[string]interface{}{
-"mangas":     mangas,
-"page":       page,
-"totalPages": totalPages,
-"source":     source,
-})
+jsonResponse(w, mangas)
 }
 
 func handleSearch(w http.ResponseWriter, r *http.Request) {
 source := r.URL.Query().Get("source")
 query := r.URL.Query().Get("q")
 
+if source == "" {
+source = "mangalivre.blog"
+}
+
 if query == "" {
 jsonError(w, "query parameter 'q' is required", http.StatusBadRequest)
 return
 }
 
-if source == "" {
-// Search all sources
-results, err := scraper.SearchAllSources(query)
-if err != nil {
-jsonError(w, err.Error(), http.StatusInternalServerError)
-return
-}
-jsonResponse(w, results)
-} else {
 mangas, err := scraper.SearchManga(source, query)
 if err != nil {
 jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
-jsonResponse(w, map[string]interface{}{
-"mangas": mangas,
-"source": source,
-"query":  query,
-})
-}
+
+jsonResponse(w, mangas)
 }
 
 func handleMangaDetails(w http.ResponseWriter, r *http.Request) {
 url := r.URL.Query().Get("url")
 if url == "" {
-jsonError(w, "query parameter 'url' is required", http.StatusBadRequest)
+jsonError(w, "url parameter is required", http.StatusBadRequest)
 return
 }
 
@@ -159,7 +181,7 @@ jsonResponse(w, manga)
 func handleChapters(w http.ResponseWriter, r *http.Request) {
 url := r.URL.Query().Get("url")
 if url == "" {
-jsonError(w, "query parameter 'url' is required", http.StatusBadRequest)
+jsonError(w, "url parameter is required", http.StatusBadRequest)
 return
 }
 
@@ -169,16 +191,13 @@ jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
 
-jsonResponse(w, map[string]interface{}{
-"chapters": chapters,
-"total":    len(chapters),
-})
+jsonResponse(w, chapters)
 }
 
 func handlePages(w http.ResponseWriter, r *http.Request) {
 url := r.URL.Query().Get("url")
 if url == "" {
-jsonError(w, "query parameter 'url' is required", http.StatusBadRequest)
+jsonError(w, "url parameter is required", http.StatusBadRequest)
 return
 }
 
@@ -188,30 +207,22 @@ jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
 
-jsonResponse(w, map[string]interface{}{
-"pages": pages,
-"total": len(pages),
-})
+jsonResponse(w, pages)
 }
 
 func handleGenres(w http.ResponseWriter, r *http.Request) {
 source := r.URL.Query().Get("source")
-
 if source == "" {
-genres, err := scraper.GetAllGenres()
-if err != nil {
-jsonError(w, err.Error(), http.StatusInternalServerError)
-return
+source = "mangalivre.blog"
 }
-jsonResponse(w, genres)
-} else {
+
 genres, err := scraper.GetGenres(source)
 if err != nil {
 jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
+
 jsonResponse(w, genres)
-}
 }
 
 func handlePopular(w http.ResponseWriter, r *http.Request) {
@@ -226,10 +237,7 @@ jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
 
-jsonResponse(w, map[string]interface{}{
-"mangas": mangas,
-"source": source,
-})
+jsonResponse(w, mangas)
 }
 
 func handleLatest(w http.ResponseWriter, r *http.Request) {
@@ -244,8 +252,5 @@ jsonError(w, err.Error(), http.StatusInternalServerError)
 return
 }
 
-jsonResponse(w, map[string]interface{}{
-"mangas": mangas,
-"source": source,
-})
+jsonResponse(w, mangas)
 }
